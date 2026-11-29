@@ -792,7 +792,7 @@ async def main() -> None:
                     last_id=stream_cursor,
                     block_ms=int(max(0.2, settings.execution_poll_seconds) * 1000),
                 )
-                if event_hub._redis is None:
+                if not event_hub.redis_available:
                     await asyncio.sleep(settings.execution_poll_seconds)
             else:
                 await asyncio.sleep(0.1)

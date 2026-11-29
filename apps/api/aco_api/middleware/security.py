@@ -19,16 +19,22 @@ class SlidingWindowRateLimiter:
         self._max_buckets = max_buckets
         self._lock = asyncio.Lock()
         self._redis = None
+        self._redis_backoff_until: float = 0.0
         settings = get_settings()
         if settings.redis_url:
             try:
                 import redis.asyncio as aioredis
-                self._redis = aioredis.from_url(settings.redis_url, decode_responses=True)
+                self._redis = aioredis.from_url(
+                    settings.redis_url,
+                    decode_responses=True,
+                    socket_connect_timeout=1.5,
+                    socket_timeout=2.0,
+                )
             except Exception:
                 self._redis = None
 
     async def check(self, key: str, *, limit: int, window_seconds: int = 60) -> tuple[bool, int]:
-        if self._redis is not None:
+        if self._redis is not None and time.monotonic() >= self._redis_backoff_until:
             try:
                 now = int(time.time())
                 bucket = f"aco:rl:{key}:{now // window_seconds}"
@@ -38,7 +44,7 @@ class SlidingWindowRateLimiter:
                 remaining = max(0, limit - int(count))
                 return int(count) <= limit, remaining
             except Exception:
-                pass
+                self._redis_backoff_until = time.monotonic() + 15.0
 
         now_f = time.monotonic()
         cutoff = now_f - window_seconds
