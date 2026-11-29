@@ -1,0 +1,34 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "aco-framework"
+version = "0.2.0"
+description = "Adaptive Cognitive Orchestration — an independent multi-orchestrator AI execution runtime"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "ACO Contributors" }]
+dependencies = [
+    "pydantic>=2.9,<3",
+    "httpx>=0.27,<1",
+    "cryptography>=44,<47",
+]
+
+[project.optional-dependencies]
+cli = ["rich>=13.9"]
+openai = ["openai>=1.50"]
+anthropic = ["anthropic>=0.40"]
+gemini = ["google-genai>=1.0"]
+observability = ["opentelemetry-api>=1.28", "opentelemetry-sdk>=1.28"]
+dev = ["pytest>=8.3", "pytest-asyncio>=0.24", "ruff>=0.7", "mypy>=1.13"]
+
+[project.scripts]
+aco = "aco.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aco"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"

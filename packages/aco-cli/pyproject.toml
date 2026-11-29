@@ -1,0 +1,16 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "aco-cli"
+version = "0.2.0"
+description = "CLI package wrapper for Adaptive Cognitive Orchestration"
+requires-python = ">=3.11"
+dependencies = ["aco-framework>=0.2.0"]
+
+[project.scripts]
+aco-cli = "aco_cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aco_cli"]

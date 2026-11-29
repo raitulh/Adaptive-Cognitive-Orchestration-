@@ -1,0 +1,13 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "aco-types"
+version = "0.2.0"
+description = "Shared type contracts for Adaptive Cognitive Orchestration"
+requires-python = ">=3.11"
+dependencies = ["aco-framework>=0.2.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aco_types"]
