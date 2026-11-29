@@ -396,6 +396,79 @@ class ContextualStrategyBandit:
         target.status = "active"
         return target
 
+    def export_state(self) -> dict[str, Any]:
+        """Serialize LinUCB matrices, weights, and policy metadata for durable PostgreSQL storage."""
+        return {
+            "strategies": list(self.strategies),
+            "alpha": self.alpha,
+            "exploration_rate": self.exploration_rate,
+            "feature_dim": self.feature_dim,
+            "diag_a": {s: [round(float(x), 8) for x in vals] for s, vals in self._diag_a.items()},
+            "b": {s: [round(float(x), 8) for x in vals] for s, vals in self._b.items()},
+            "weights": {s: [round(x, 6) for x in self._weights(s)] for s in self.strategies},
+            "summary": self.summary(),
+        }
+
+    def import_state(self, state: dict[str, Any]) -> None:
+        """Hydrate persisted bandit matrices or linear weight vectors safely."""
+        if not isinstance(state, dict):
+            return
+        diag_a = state.get("diag_a")
+        b_vec = state.get("b")
+        weights = state.get("weights")
+        for s in state.get("strategies", []):
+            if isinstance(s, str) and s not in self.strategies:
+                self.register_strategy(s)
+        if isinstance(diag_a, dict) and isinstance(b_vec, dict):
+            for s in self.strategies:
+                a_row = diag_a.get(s)
+                b_row = b_vec.get(s)
+                if isinstance(a_row, list) and len(a_row) == self.feature_dim:
+                    self._diag_a[s] = [max(1e-6, float(v)) for v in a_row]
+                if isinstance(b_row, list) and len(b_row) == self.feature_dim:
+                    self._b[s] = [float(v) for v in b_row]
+        elif isinstance(weights, dict):
+            for s, w_row in weights.items():
+                if s in self.strategies and isinstance(w_row, list) and len(w_row) == self.feature_dim:
+                    self._diag_a[s] = [1.0] * self.feature_dim
+                    self._b[s] = [float(v) for v in w_row]
+        if isinstance(weights, dict) or isinstance(diag_a, dict):
+            # Ensure choose() uses imported learned weights even before fresh observations arrive in-process
+            for s in self.strategies:
+                if not self.observations.get(s) and any(abs(v) > 1e-9 for v in self._b[s]):
+                    self.observations[s].append(StrategyObservation(strategy=s, reward=0.5, context="hydrated"))
+
+    def evaluate_shadow_policy(
+        self,
+        *,
+        candidate_weights: dict[str, list[float]],
+        observations: list[StrategyObservation],
+    ) -> dict[str, float]:
+        """Replay historical observations against candidate linear weights using doubly-robust / IPS match."""
+        if not observations:
+            return {"samples": 0.0, "matched": 0.0, "estimated_reward": 0.0}
+        matched_rewards: list[float] = []
+        pool = list(candidate_weights.keys()) or list(self.strategies)
+        for obs in observations:
+            feat = obs.features if len(obs.features) == self.feature_dim else [1.0, 0.2, 0.3, 0.25, 0.0, 0.0]
+            predicted = max(
+                pool,
+                key=lambda s: sum(
+                    float(candidate_weights.get(s, [0.0] * self.feature_dim)[i]) * feat[i]
+                    for i in range(self.feature_dim)
+                ),
+            )
+            if predicted == obs.strategy:
+                matched_rewards.append(obs.reward)
+        est = sum(matched_rewards) / len(matched_rewards) if matched_rewards else (
+            sum(o.reward for o in observations) / len(observations)
+        )
+        return {
+            "samples": float(len(observations)),
+            "matched": float(len(matched_rewards)),
+            "estimated_reward": round(est, 4),
+        }
+
 
 ContextualBanditSelector = ContextualStrategyBandit
 

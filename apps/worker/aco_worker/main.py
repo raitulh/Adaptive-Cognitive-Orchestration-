@@ -11,8 +11,11 @@ from uuid import uuid4
 
 from aco import Engine, Orchestrator, Workflow
 from aco.models import AgentResult, Checkpoint, ExecutionStatus, MemoryKind
+from aco.observability import configure_otel_exporter
+from aco.recovery import CheckpointStore
 from aco_api.config import get_settings
 from aco_api.db import SessionLocal
+from aco_api.dependencies import apply_rls_context
 from aco_api.models import (
     AgentRecord,
     CoordinationEvent,
@@ -26,11 +29,12 @@ from aco_api.models import (
     ExecutionStep,
     ExecutionTask,
     OrchestratorRecord,
+    StrategyRegistryRecord,
     UsageRecord,
     WorkerInstance,
 )
 from aco_api.services.audit import create_notification, dispatch_webhooks
-from aco_api.services.events_bus import record_execution_event_with_outbox
+from aco_api.services.events_bus import event_hub, record_execution_event_with_outbox
 from aco_api.services.pg_memory import PgMemoryStore
 from aco_api.services.runtime_bridge import agent_from_record, build_provider_registry, build_tool_registry
 from aco_api.services.storage import object_storage
@@ -40,7 +44,70 @@ from sqlalchemy.orm import selectinload
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("aco.worker")
 settings = get_settings()
+configure_otel_exporter(service_name="aco-worker", otlp_endpoint=settings.otel_exporter_otlp_endpoint)
 WORKER_INSTANCE_ID = f"{settings.worker_id}-{os.getpid()}-{uuid4().hex[:6]}"
+
+
+class DbCheckpointStore(CheckpointStore):
+    """Durable checkpoint store that persists snapshots directly to PostgreSQL/SQLite and object storage."""
+
+    def __init__(self, *, organization_id: str, execution_id: str) -> None:
+        self.organization_id = organization_id
+        self.execution_id = execution_id
+        self._cache: dict[str, Checkpoint] = {}
+        self._order: list[str] = []
+
+    async def save(self, checkpoint: Checkpoint) -> None:
+        self._cache[checkpoint.id] = checkpoint
+        if checkpoint.id not in self._order:
+            self._order.append(checkpoint.id)
+        snap_dict = checkpoint.model_dump(mode="json")
+        obj_key = await object_storage.put_text(
+            f"checkpoints/{self.organization_id}/{self.execution_id}/{checkpoint.id}.json",
+            json.dumps(snap_dict),
+        )
+        async with SessionLocal() as cp_db:
+            await apply_rls_context(cp_db, self.organization_id)
+            existing = await cp_db.get(ExecutionCheckpoint, checkpoint.id)
+            if not existing:
+                cp_db.add(ExecutionCheckpoint(
+                    id=checkpoint.id,
+                    organization_id=self.organization_id,
+                    execution_id=self.execution_id,
+                    schema_version=checkpoint.schema_version,
+                    checkpoint_type=checkpoint.checkpoint_type,
+                    step_index=checkpoint.step_index,
+                    completed_nodes=checkpoint.completed_nodes,
+                    skipped_nodes=checkpoint.skipped_nodes,
+                    failed_nodes=checkpoint.failed_nodes,
+                    pending_approval_node=checkpoint.pending_approval_node,
+                    state_snapshot={"node_outputs": snap_dict.get("node_outputs", {})},
+                    object_key=obj_key,
+                    expires_at=checkpoint.expires_at,
+                ))
+                await cp_db.commit()
+
+    def seed_cached(self, checkpoint: Checkpoint) -> None:
+        self._cache[checkpoint.id] = checkpoint
+        if checkpoint.id not in self._order:
+            self._order.append(checkpoint.id)
+
+    async def load(self, checkpoint_id: str) -> Checkpoint | None:
+        cp = self._cache.get(checkpoint_id)
+        if cp and cp.expires_at and _as_utc(cp.expires_at) <= datetime.now(timezone.utc):
+            return None
+        return cp
+
+    async def latest(self, execution_id: str) -> Checkpoint | None:
+        now = datetime.now(timezone.utc)
+        for cid in reversed(self._order):
+            cp = self._cache.get(cid)
+            if cp and cp.execution_id == execution_id and (not cp.expires_at or _as_utc(cp.expires_at) > now):
+                return cp
+        return None
+
+    async def list_for_execution(self, execution_id: str) -> list[Checkpoint]:
+        return [self._cache[cid] for cid in self._order if self._cache[cid].execution_id == execution_id]
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -248,9 +315,24 @@ async def _process_execution(execution_id: str) -> None:
             .where(ExecutionCheckpoint.execution_id == execution_id)
             .order_by(ExecutionCheckpoint.step_index.asc())
         )).all()
+        active_strategy_rec = await db.scalar(
+            select(StrategyRegistryRecord)
+            .where(
+                StrategyRegistryRecord.organization_id == org_id,
+                StrategyRegistryRecord.status == "active",
+            )
+            .order_by(StrategyRegistryRecord.version.desc())
+        )
         await db.commit()
 
-    runtime = Engine(name=project_name, providers=providers, tools=tools, memory=False)
+    cp_store = DbCheckpointStore(organization_id=org_id, execution_id=execution_id)
+    runtime = Engine(name=project_name, providers=providers, tools=tools, memory=False, checkpoint_store=cp_store)
+    if active_strategy_rec and active_strategy_rec.weights:
+        saved_bandit = (active_strategy_rec.metrics or {}).get("bandit_state")
+        runtime.meta.bandit.import_state(
+            saved_bandit if isinstance(saved_bandit, dict) else {"weights": active_strategy_rec.weights}
+        )
+
     for cp_row in prior_cps:
         if cp_row.expires_at and _as_utc(cp_row.expires_at) <= datetime.now(timezone.utc):
             continue
@@ -259,7 +341,7 @@ async def _process_execution(execution_id: str) -> None:
             nid: AgentResult.model_validate(val)
             for nid, val in (snap.get("node_outputs") or {}).items()
         }
-        await runtime.recovery.checkpoints.save(Checkpoint(
+        cp_store.seed_cached(Checkpoint(
             id=cp_row.id,
             execution_id=execution_id,
             schema_version=cp_row.schema_version,
@@ -274,6 +356,7 @@ async def _process_execution(execution_id: str) -> None:
 
     async def persist_event(event):
         async with SessionLocal() as event_db:
+            await apply_rls_context(event_db, org_id)
             await record_execution_event_with_outbox(
                 event_db,
                 organization_id=org_id,
@@ -283,6 +366,54 @@ async def _process_execution(execution_id: str) -> None:
                 payload=event.payload,
                 trace_id=event.trace_id,
             )
+            node_id = str((event.payload or {}).get("node_id") or "")
+            if node_id and event.event_type in {
+                "task.started",
+                "task.completed",
+                "task.failed",
+                "task.skipped",
+                "task.waiting_approval",
+            }:
+                status_map = {
+                    "task.started": "running",
+                    "task.completed": "completed",
+                    "task.failed": "failed",
+                    "task.skipped": "skipped",
+                    "task.waiting_approval": "waiting",
+                }
+                existing_task = await event_db.scalar(
+                    select(ExecutionTask).where(
+                        ExecutionTask.execution_id == execution_id,
+                        ExecutionTask.node_key == node_id,
+                    )
+                )
+                now_ts = datetime.now(timezone.utc)
+                new_status = status_map[event.event_type]
+                if not existing_task:
+                    event_db.add(ExecutionTask(
+                        organization_id=org_id,
+                        execution_id=execution_id,
+                        node_key=node_id,
+                        name=event.message[:160],
+                        node_type=str((event.payload or {}).get("type") or "agent"),
+                        status=new_status,
+                        attempt=int((event.payload or {}).get("attempts", 1) or 1),
+                        fencing_token=claim_token,
+                        worker_id=claim_worker,
+                        error=str((event.payload or {}).get("error") or "") or None,
+                        started_at=now_ts if new_status == "running" else None,
+                        finished_at=now_ts if new_status in {"completed", "failed", "skipped"} else None,
+                    ))
+                else:
+                    existing_task.status = new_status
+                    existing_task.fencing_token = claim_token
+                    existing_task.worker_id = claim_worker
+                    if new_status == "running" and not existing_task.started_at:
+                        existing_task.started_at = now_ts
+                    if new_status in {"completed", "failed", "skipped"}:
+                        existing_task.finished_at = now_ts
+                    if (event.payload or {}).get("error"):
+                        existing_task.error = str(event.payload["error"])[:2000]
             await event_db.commit()
 
     runtime.events.subscribe(persist_event)
@@ -384,38 +515,70 @@ async def _process_execution(execution_id: str) -> None:
                 active_lease.released_at = now
 
             last_cp_id = result.checkpoints[-1].id if result.checkpoints else None
+            last_cp = result.checkpoints[-1] if result.checkpoints else None
+            failed_set = set(last_cp.failed_nodes if last_cp else [])
+            skipped_set = set(last_cp.skipped_nodes if last_cp else [])
+
             for idx, (node_key, agent_res) in enumerate(result.node_results.items()):
-                task_rec = ExecutionTask(
-                    organization_id=org_id,
-                    execution_id=execution_id,
-                    node_key=node_key,
-                    name=agent_res.agent_name,
-                    agent_id=agent_res.agent_id if len(agent_res.agent_id) <= 36 else None,
-                    status="completed",
-                    attempt=agent_res.attempts,
-                    priority=idx,
-                    fencing_token=claim_token,
-                    checkpoint_id=last_cp_id,
-                    worker_id=claim_worker,
-                    output_text=agent_res.output,
-                    started_at=agent_res.started_at,
-                    finished_at=agent_res.finished_at,
+                node_status = "failed" if node_key in failed_set else ("skipped" if node_key in skipped_set else "completed")
+                task_rec = await finish_db.scalar(
+                    select(ExecutionTask).where(
+                        ExecutionTask.execution_id == execution_id,
+                        ExecutionTask.node_key == node_key,
+                    )
                 )
-                finish_db.add(task_rec)
-                await finish_db.flush()
-                lat = (agent_res.finished_at - agent_res.started_at).total_seconds() * 1000.0
-                finish_db.add(ExecutionStep(
-                    organization_id=org_id,
-                    execution_id=execution_id,
-                    task_id=task_rec.id,
-                    step_index=idx,
-                    step_type="agent_turn",
-                    actor=agent_res.agent_name,
-                    input_tokens=agent_res.input_tokens or 0,
-                    output_tokens=agent_res.output_tokens or 0,
-                    cost_usd=agent_res.estimated_cost_usd or 0.0,
-                    latency_ms=round(lat, 2),
-                ))
+                if not task_rec:
+                    task_rec = ExecutionTask(
+                        organization_id=org_id,
+                        execution_id=execution_id,
+                        node_key=node_key,
+                        name=agent_res.agent_name,
+                        agent_id=agent_res.agent_id if len(agent_res.agent_id) <= 36 else None,
+                        status=node_status,
+                        attempt=agent_res.attempts,
+                        priority=idx,
+                        fencing_token=claim_token,
+                        checkpoint_id=last_cp_id,
+                        worker_id=claim_worker,
+                        output_text=agent_res.output,
+                        started_at=agent_res.started_at,
+                        finished_at=agent_res.finished_at,
+                    )
+                    finish_db.add(task_rec)
+                    await finish_db.flush()
+                else:
+                    task_rec.name = agent_res.agent_name
+                    task_rec.agent_id = agent_res.agent_id if len(agent_res.agent_id) <= 36 else task_rec.agent_id
+                    task_rec.status = node_status
+                    task_rec.attempt = agent_res.attempts
+                    task_rec.priority = idx
+                    task_rec.fencing_token = claim_token
+                    task_rec.checkpoint_id = last_cp_id
+                    task_rec.worker_id = claim_worker
+                    task_rec.output_text = agent_res.output
+                    task_rec.started_at = agent_res.started_at
+                    task_rec.finished_at = agent_res.finished_at
+
+                existing_step = await finish_db.scalar(
+                    select(ExecutionStep).where(
+                        ExecutionStep.execution_id == execution_id,
+                        ExecutionStep.task_id == task_rec.id,
+                    )
+                )
+                if not existing_step:
+                    lat = (agent_res.finished_at - agent_res.started_at).total_seconds() * 1000.0
+                    finish_db.add(ExecutionStep(
+                        organization_id=org_id,
+                        execution_id=execution_id,
+                        task_id=task_rec.id,
+                        step_index=idx,
+                        step_type="agent_turn",
+                        actor=agent_res.agent_name,
+                        input_tokens=agent_res.input_tokens or 0,
+                        output_tokens=agent_res.output_tokens or 0,
+                        cost_usd=agent_res.estimated_cost_usd or 0.0,
+                        latency_ms=round(lat, 2),
+                    ))
 
             for cp in result.checkpoints:
                 existing_cp = await finish_db.get(ExecutionCheckpoint, cp.id)
@@ -496,6 +659,37 @@ async def _process_execution(execution_id: str) -> None:
                     latency_ms=elapsed_ms,
                     tokens=total_tok,
                 ))
+                exported_bandit = runtime.meta.bandit.export_state()
+                latest_strat = await finish_db.scalar(
+                    select(StrategyRegistryRecord)
+                    .where(
+                        StrategyRegistryRecord.organization_id == org_id,
+                        StrategyRegistryRecord.status == "active",
+                    )
+                    .order_by(StrategyRegistryRecord.version.desc())
+                )
+                if latest_strat:
+                    latest_strat.weights = exported_bandit.get("weights", latest_strat.weights)
+                    latest_strat.metrics = {
+                        **(latest_strat.metrics or {}),
+                        "samples": int((latest_strat.metrics or {}).get("samples", 0)) + 1,
+                        "last_strategy": result.strategy,
+                        "last_reward": round(float(eval_score if eval_score is not None else 0.8), 4),
+                        "bandit_state": exported_bandit,
+                    }
+                else:
+                    finish_db.add(StrategyRegistryRecord(
+                        organization_id=org_id,
+                        name="contextual-bandit",
+                        version=1,
+                        status="active",
+                        weights=exported_bandit.get("weights", {}),
+                        metrics={
+                            "samples": 1,
+                            "last_reward": round(float(eval_score if eval_score is not None else 0.8), 4),
+                            "bandit_state": exported_bandit,
+                        },
+                    ))
                 if result.output:
                     pg_mem_write = PgMemoryStore(finish_db, project_id=project_id, execution_id=execution_id)
                     await pg_mem_write.add(
@@ -560,17 +754,53 @@ async def process_execution(execution_id: str) -> None:
 
 
 async def main() -> None:
-    logger.info("ACO worker %s started", WORKER_INSTANCE_ID)
+    max_slots = max(1, settings.worker_max_concurrency)
+    logger.info("ACO worker %s started (concurrency=%s)", WORKER_INSTANCE_ID, max_slots)
     await upsert_worker_heartbeat(active_executions=0, status="online")
+    active_tasks: set[asyncio.Task[None]] = set()
+    stream_cursor = "$"
+
+    async def _run_slot(exec_id: str) -> None:
+        try:
+            await _process_execution(exec_id)
+        finally:
+            await upsert_worker_heartbeat(active_executions=max(0, len(active_tasks) - 1))
+
     while True:
         try:
-            execution_id = await claim_one()
-            if not execution_id:
-                await upsert_worker_heartbeat(active_executions=0, status="online")
-                await asyncio.sleep(settings.execution_poll_seconds)
-                continue
-            await process_execution(execution_id)
+            done_tasks = {t for t in active_tasks if t.done()}
+            for dt in done_tasks:
+                active_tasks.discard(dt)
+                try:
+                    dt.result()
+                except Exception:
+                    logger.exception("Concurrent worker task failed")
+
+            claimed_any = False
+            while len(active_tasks) < max_slots:
+                execution_id = await claim_one()
+                if not execution_id:
+                    break
+                claimed_any = True
+                task = asyncio.create_task(_run_slot(execution_id))
+                active_tasks.add(task)
+                await upsert_worker_heartbeat(active_executions=len(active_tasks), status="online")
+
+            if not claimed_any and len(active_tasks) < max_slots:
+                await upsert_worker_heartbeat(active_executions=len(active_tasks), status="online")
+                _, stream_cursor = await event_hub.wait_for_stream_job(
+                    last_id=stream_cursor,
+                    block_ms=int(max(0.2, settings.execution_poll_seconds) * 1000),
+                )
+                if event_hub._redis is None:
+                    await asyncio.sleep(settings.execution_poll_seconds)
+            else:
+                await asyncio.sleep(0.1)
         except asyncio.CancelledError:
+            for t in active_tasks:
+                t.cancel()
+            if active_tasks:
+                await asyncio.gather(*active_tasks, return_exceptions=True)
             await upsert_worker_heartbeat(active_executions=0, status="stopped")
             raise
         except Exception:

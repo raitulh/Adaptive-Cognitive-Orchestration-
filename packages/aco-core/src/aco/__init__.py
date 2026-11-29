@@ -43,7 +43,7 @@ from aco.models import (
     TaskStatus,
     Workflow,
 )
-from aco.observability import TelemetryRecorder
+from aco.observability import TelemetryRecorder, configure_otel_exporter
 from aco.orchestrator_manager import OrchestratorManager
 from aco.orchestrators import Orchestrator
 from aco.protocols import A2AAdapter, MCPClient
@@ -58,6 +58,7 @@ from aco.providers import (
 )
 from aco.recovery import CheckpointStore, InMemoryCheckpointStore, RecoveryEngine
 from aco.scheduler import TaskScheduler
+from aco.security.ssrf import build_ssrf_safe_async_client, validate_outbound_url, validate_outbound_url_async
 from aco.state_machine import validate_execution_transition, validate_task_transition
 from aco.tools import Tool, ToolRegistry, create_builtin_tools
 
@@ -135,8 +136,12 @@ __all__ = [
     "VerificationEngine",
     "WeightedRewardSelector",
     "Workflow",
+    "build_ssrf_safe_async_client",
+    "configure_otel_exporter",
     "create_builtin_tools",
     "rrf_fuse_ranks",
     "validate_execution_transition",
+    "validate_outbound_url",
+    "validate_outbound_url_async",
     "validate_task_transition",
 ]

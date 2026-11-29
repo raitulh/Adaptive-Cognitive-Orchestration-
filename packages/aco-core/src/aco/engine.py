@@ -25,7 +25,7 @@ from aco.models import (
 from aco.observability.telemetry import TelemetryRecorder
 from aco.orchestrators import Orchestrator
 from aco.providers.registry import ProviderRegistry
-from aco.recovery.recovery import RecoveryEngine
+from aco.recovery.recovery import CheckpointStore, RecoveryEngine
 from aco.scheduler.scheduler import TaskScheduler
 from aco.state_machine import validate_execution_transition
 from aco.tools.base import ToolRegistry
@@ -42,6 +42,7 @@ class Engine:
         tools: ToolRegistry | None = None,
         events: EventBus | None = None,
         memory_store: MemoryBackend | None = None,
+        checkpoint_store: CheckpointStore | None = None,
         adaptive: bool = True,
         memory: bool = True,
         max_concurrency: int = 8,
@@ -60,7 +61,7 @@ class Engine:
         self.policy = policy or Policy(max_concurrency=max_concurrency)
         self.reward_config = reward_config or RewardConfig()
         self.telemetry = TelemetryRecorder()
-        self.recovery = RecoveryEngine()
+        self.recovery = RecoveryEngine(checkpoint_store=checkpoint_store)
         self.scheduler = TaskScheduler(
             max_concurrency=max_concurrency,
             rate_per_second=rate_per_second,

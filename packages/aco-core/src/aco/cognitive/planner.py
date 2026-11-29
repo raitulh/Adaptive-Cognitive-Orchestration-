@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Sequence
 from typing import Any, Literal
 
-from aco.models import ExecutionPlan, Policy, TaskFeatures
+from aco.models import ExecutionPlan, LLMMessage, Policy, TaskFeatures
 
 _INTENT_KEYWORDS: dict[str, tuple[str, ...]] = {
     "research": ("research", "investigate", "compare", "survey", "summarize", "find", "literature", "analyze"),
@@ -170,3 +171,69 @@ class CognitiveCore:
             requires_approval=requires_approval,
             features=features,
         )
+
+    async def plan_with_provider(
+        self,
+        task: str,
+        *,
+        agents: Sequence[Any],
+        provider: Any = None,
+        model: str = "mock-model",
+        orchestrator_strategy: str = "adaptive",
+        has_children: bool = False,
+        policy: Policy | None = None,
+        historical_similarity: float = 0.0,
+    ) -> ExecutionPlan:
+        """LLM-assisted structured planning with deterministic heuristic fallback."""
+        base_plan = self.plan(
+            task,
+            agents=agents,
+            orchestrator_strategy=orchestrator_strategy,
+            has_children=has_children,
+            policy=policy,
+            historical_similarity=historical_similarity,
+        )
+        if provider is None:
+            return base_plan
+
+        allowed = list(policy.allowed_strategies) if policy else [
+            "sequential",
+            "parallel",
+            "supervisor",
+            "collaborative",
+            "hierarchical",
+            "event_driven",
+            "reviewer_loop",
+        ]
+        prompt = (
+            "Return strict JSON with keys 'intent', 'subtasks' (array of strings), "
+            f"'recommended_strategy' (one of {allowed}), and 'rationale'. Task: {base_plan.normalized_task}"
+        )
+        try:
+            resp = await provider.generate(
+                model=model,
+                messages=[
+                    LLMMessage(role="system", content="You are the ACO Cognitive Planner. Output valid JSON only."),
+                    LLMMessage(role="user", content=prompt),
+                ],
+                temperature=0.1,
+            )
+            parsed = json.loads((resp.content or "").strip())
+            if not isinstance(parsed, dict):
+                return base_plan
+            subtasks = [str(s).strip() for s in parsed.get("subtasks", []) if str(s).strip()][:8]
+            strat = str(parsed.get("recommended_strategy", "")).strip()
+            selected = (
+                base_plan.selected_strategy
+                if orchestrator_strategy != "adaptive"
+                else (strat if strat in allowed else base_plan.selected_strategy)
+            )
+            return base_plan.model_copy(update={
+                "intent": str(parsed.get("intent") or base_plan.intent),
+                "selected_strategy": selected,
+                "subtasks": subtasks or base_plan.subtasks,
+                "rationale": str(parsed.get("rationale") or base_plan.rationale),
+                "estimated_steps": max(len(agents), len(subtasks or base_plan.subtasks), 1),
+            })
+        except Exception:
+            return base_plan

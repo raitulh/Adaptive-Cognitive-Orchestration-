@@ -7,39 +7,53 @@ from aco_api.config import get_settings
 
 
 class ObjectStorageService:
-    """S3-compatible object storage adapter with local filesystem fallback."""
+    """S3-compatible object storage adapter with cached client and local filesystem fallback."""
 
     def __init__(self, local_root: str = ".aco_artifacts") -> None:
         self.settings = get_settings()
         self.local_root = Path(local_root)
+        self._cached_client = None
+        self._cached_key: tuple[str | None, str | None] | None = None
+        self._verified_buckets: set[str] = set()
 
     def _s3_client(self):
         if not self.settings.s3_endpoint_url or not self.settings.s3_access_key:
             return None
+        cache_key = (self.settings.s3_endpoint_url, self.settings.s3_access_key)
+        if self._cached_client is not None and self._cached_key == cache_key:
+            return self._cached_client
         import boto3
-        return boto3.client(
+        from botocore.config import Config
+
+        self._cached_client = boto3.client(
             "s3",
             endpoint_url=self.settings.s3_endpoint_url,
             aws_access_key_id=self.settings.s3_access_key,
             aws_secret_access_key=self.settings.s3_secret_key,
+            config=Config(connect_timeout=5, read_timeout=15, retries={"max_attempts": 2}),
         )
+        self._cached_key = cache_key
+        return self._cached_client
 
     async def put_text(self, key: str, content: str) -> str:
         safe_key = key.lstrip("/").replace("..", "")
         client = self._s3_client()
         if client is not None:
             def _upload():
-                try:
-                    client.head_bucket(Bucket=self.settings.s3_bucket)
-                except Exception:
-                    client.create_bucket(Bucket=self.settings.s3_bucket)
+                bucket = self.settings.s3_bucket
+                if bucket not in self._verified_buckets:
+                    try:
+                        client.head_bucket(Bucket=bucket)
+                    except Exception:
+                        client.create_bucket(Bucket=bucket)
+                    self._verified_buckets.add(bucket)
                 client.put_object(
-                    Bucket=self.settings.s3_bucket,
+                    Bucket=bucket,
                     Key=safe_key,
                     Body=content.encode("utf-8"),
                     ContentType="application/json",
                 )
-                return f"s3://{self.settings.s3_bucket}/{safe_key}"
+                return f"s3://{bucket}/{safe_key}"
             return await asyncio.to_thread(_upload)
 
         target = (self.local_root / safe_key).resolve()

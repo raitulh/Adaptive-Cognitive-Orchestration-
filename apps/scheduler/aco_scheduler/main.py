@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 
+from aco.observability import configure_otel_exporter
+from aco.security.ssrf import build_ssrf_safe_async_client, validate_outbound_url_async
 from aco_api.config import get_settings
 from aco_api.db import SessionLocal
 from aco_api.models import (
@@ -11,14 +15,19 @@ from aco_api.models import (
     Execution,
     MemoryItemRecord,
     TransactionalOutbox,
+    WebhookDelivery,
+    WebhookRecord,
     WorkerInstance,
 )
+from aco_api.security import decrypt_secret
+from aco_api.services.audit import sign_webhook_payload
 from aco_api.services.events_bus import event_hub
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("aco.scheduler")
 settings = get_settings()
+configure_otel_exporter(service_name="aco-scheduler", otlp_endpoint=settings.otel_exporter_otlp_endpoint)
 
 
 async def run_scheduler_tick() -> dict[str, int]:
@@ -84,9 +93,53 @@ async def run_scheduler_tick() -> dict[str, int]:
             purged_memories += 1
 
         await db.execute(delete(AuthSession).where(AuthSession.expires_at < now - timedelta(days=30)))
+
+        # 5. Retry transient webhook delivery failures (with exponential backoff cap)
+        retried_webhooks = 0
+        retry_cutoff = now - timedelta(seconds=30)
+        failed_deliveries = (await db.scalars(
+            select(WebhookDelivery)
+            .where(
+                WebhookDelivery.attempts < 3,
+                WebhookDelivery.delivered_at <= retry_cutoff,
+                or_(WebhookDelivery.status_code.is_(None), WebhookDelivery.status_code >= 500),
+            )
+            .order_by(WebhookDelivery.delivered_at.asc())
+            .limit(20)
+        )).all()
+        for delivery in failed_deliveries:
+            hook = await db.get(WebhookRecord, delivery.webhook_id)
+            if not hook or not hook.is_active:
+                delivery.attempts = 3
+                continue
+            delivery.attempts += 1
+            delivery.delivered_at = now
+            try:
+                await validate_outbound_url_async(hook.url)
+                raw_secret = decrypt_secret(hook.secret_ciphertext)
+                body_bytes = json.dumps({"event": delivery.event_type, "data": delivery.payload}, default=str).encode("utf-8")
+                ts = str(int(time.time()))
+                sig = sign_webhook_payload(raw_secret, ts, body_bytes)
+                async with build_ssrf_safe_async_client(timeout=5.0) as client:
+                    resp = await client.post(
+                        hook.url,
+                        content=body_bytes,
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-ACO-Event": delivery.event_type,
+                            "X-ACO-Timestamp": ts,
+                            "X-ACO-Signature-256": sig,
+                        },
+                    )
+                    delivery.status_code = resp.status_code
+                    delivery.response_body = resp.text[:500]
+            except Exception as exc:
+                delivery.response_body = f"{type(exc).__name__}: {exc}"[:500]
+            retried_webhooks += 1
+
         await db.commit()
 
-    return {"relayed": relayed, "reclaimed": reclaimed, "purged_memories": purged_memories}
+    return {"relayed": relayed, "reclaimed": reclaimed, "purged_memories": purged_memories, "retried_webhooks": retried_webhooks}
 
 
 async def main() -> None:

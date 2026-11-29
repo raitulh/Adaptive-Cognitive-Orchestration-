@@ -8,10 +8,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import httpx
-
 from aco.errors import ToolValidationError
-from aco.security.ssrf import validate_outbound_url
+from aco.security.ssrf import build_ssrf_safe_async_client, validate_outbound_url_async
 from aco.tools.base import Tool, ToolRegistry
 
 _BINARY: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
@@ -125,7 +123,7 @@ def restricted_file_reader(root: str | Path) -> Tool:
 
 def safe_http_client(*, allow_private: bool = False, max_bytes: int = 262_144) -> Tool:
     async def http_request(arguments: dict[str, Any]) -> dict[str, Any]:
-        url = validate_outbound_url(arguments["url"], allow_private=allow_private)
+        url = await validate_outbound_url_async(arguments["url"], allow_private=allow_private)
         method = str(arguments.get("method", "GET")).upper()
         if method not in {"GET", "POST", "HEAD"}:
             raise ToolValidationError("HTTP method must be GET, POST, or HEAD")
@@ -133,7 +131,7 @@ def safe_http_client(*, allow_private: bool = False, max_bytes: int = 262_144) -
         if not isinstance(headers, dict):
             raise ToolValidationError("headers must be an object")
         body = arguments.get("body")
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+        async with build_ssrf_safe_async_client(allow_private=allow_private, timeout=15.0) as client:
             response = await client.request(
                 method,
                 url,

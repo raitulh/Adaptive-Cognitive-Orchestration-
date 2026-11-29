@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import socket
 from urllib.parse import urlparse
+
+import httpx
 
 from aco.errors import SecurityError
 
@@ -69,3 +72,25 @@ def validate_outbound_url(url: str, *, allow_private: bool = False) -> str:
         if _is_unsafe_ip(ip_obj):
             raise SecurityError(f"Destination host '{host}' resolved to restricted IP {ip_obj}")
     return url
+
+
+async def validate_outbound_url_async(url: str, *, allow_private: bool = False) -> str:
+    """Non-blocking SSRF validation safe to call inside asyncio workers and API handlers."""
+    return await asyncio.to_thread(validate_outbound_url, url, allow_private=allow_private)
+
+
+def build_ssrf_safe_async_client(
+    *,
+    allow_private: bool = False,
+    timeout: float = 15.0,
+) -> httpx.AsyncClient:
+    """Create an httpx.AsyncClient that forbids redirects and re-checks SSRF at dispatch time."""
+
+    async def _guard_request(request: httpx.Request) -> None:
+        await validate_outbound_url_async(str(request.url), allow_private=allow_private)
+
+    return httpx.AsyncClient(
+        timeout=timeout,
+        follow_redirects=False,
+        event_hooks={"request": [_guard_request]},
+    )

@@ -70,6 +70,55 @@ class ExecutionEventStreamHub:
         except Exception:
             return False
 
+    async def wait_for_stream_job(self, *, last_id: str = "$", block_ms: int = 1000) -> tuple[str | None, str]:
+        """Wait briefly on Redis Stream aco:executions so workers wake immediately without hot polling."""
+        if self._redis is None:
+            return None, last_id
+        try:
+            resp = await self._redis.xread({"aco:executions": last_id}, count=1, block=block_ms)
+            if resp:
+                _, entries = resp[0]
+                if entries:
+                    msg_id, fields = entries[-1]
+                    return fields.get("execution_id"), str(msg_id)
+        except Exception:
+            pass
+        return None, last_id
+
+    async def pump_redis_events(
+        self,
+        execution_id: str,
+        queue: asyncio.Queue[dict[str, Any]],
+        stop_event: asyncio.Event,
+    ) -> None:
+        """Bridge cross-process Redis Streams execution events into local SSE queues."""
+        if self._redis is None:
+            return
+        last_id = "0-0"
+        stream_key = f"aco:events:{execution_id}"
+        while not stop_event.is_set():
+            try:
+                resp = await self._redis.xread({stream_key: last_id}, count=50, block=1000)
+                if not resp:
+                    continue
+                for _, entries in resp:
+                    for msg_id, fields in entries:
+                        last_id = str(msg_id)
+                        raw_data = fields.get("data")
+                        if not raw_data:
+                            continue
+                        try:
+                            event_obj = json.loads(raw_data)
+                            queue.put_nowait(event_obj)
+                        except asyncio.QueueFull:
+                            pass
+                        except Exception:
+                            pass
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(0.5)
+
 
 event_hub = ExecutionEventStreamHub()
 
@@ -93,13 +142,14 @@ async def record_execution_event_with_outbox(
         payload=payload or {},
     )
     db.add(ev)
-    db.add(TransactionalOutbox(
+    outbox_row = TransactionalOutbox(
         organization_id=organization_id,
         aggregate_type="execution",
         aggregate_id=execution_id,
         event_type=event_type,
         payload={"execution_id": execution_id, "message": message[:500], **(payload or {})},
-    ))
+    )
+    db.add(outbox_row)
     await db.flush()
     await event_hub.publish_local(
         execution_id,
@@ -112,4 +162,6 @@ async def record_execution_event_with_outbox(
             "created_at": (ev.created_at or datetime.now(timezone.utc)).isoformat(),
         },
     )
+    if event_hub._redis is not None:
+        outbox_row.published_at = datetime.now(timezone.utc)
     return ev

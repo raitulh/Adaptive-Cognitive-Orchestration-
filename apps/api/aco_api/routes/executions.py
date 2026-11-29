@@ -248,6 +248,7 @@ async def get_execution(
         for c in checkpoints
     ]
     data["evaluation"] = result_rec.evaluation_report if result_rec else None
+    data["workflow_snapshot"] = (row.extra_metadata or {}).get("workflow_snapshot")
     return data
 
 
@@ -304,6 +305,8 @@ async def stream_execution_events(
     async def event_generator():
         seen_ids: set[str] = set()
         queue = event_hub.subscribe(execution_id)
+        stop_redis = asyncio.Event()
+        redis_task = asyncio.create_task(event_hub.pump_redis_events(execution_id, queue, stop_redis))
         try:
             initial = (await db.scalars(
                 select(ExecutionEventRecord)
@@ -318,16 +321,43 @@ async def stream_execution_events(
                 if await request.is_disconnected():
                     break
                 try:
-                    item = await asyncio.wait_for(queue.get(), timeout=2.0)
-                    if item.get("id") not in seen_ids:
-                        seen_ids.add(str(item.get("id")))
+                    item = await asyncio.wait_for(queue.get(), timeout=1.0)
+                    item_id = str(item.get("id") or "")
+                    if item_id and item_id not in seen_ids:
+                        seen_ids.add(item_id)
                         yield f"data: {json.dumps(item, default=str)}\n\n"
                 except asyncio.TimeoutError:
-                    yield ": keepalive\n\n"
+                    # DB incremental tail fallback for SQLite/no-Redis cross-process workers
+                    fresh_events = (await db.scalars(
+                        select(ExecutionEventRecord)
+                        .where(ExecutionEventRecord.execution_id == execution_id)
+                        .order_by(ExecutionEventRecord.created_at.asc())
+                    )).all()
+                    emitted_any = False
+                    for ev in fresh_events:
+                        if ev.id not in seen_ids:
+                            seen_ids.add(ev.id)
+                            emitted_any = True
+                            yield f"data: {json.dumps(_event_dict(ev), default=str)}\n\n"
+                    if not emitted_any:
+                        yield ": keepalive\n\n"
                 await db.refresh(row)
                 if row.status in {"completed", "failed", "cancelled", "timed_out"} and queue.empty():
+                    # Flush any final persisted events before closing SSE stream
+                    final_events = (await db.scalars(
+                        select(ExecutionEventRecord)
+                        .where(ExecutionEventRecord.execution_id == execution_id)
+                        .order_by(ExecutionEventRecord.created_at.asc())
+                    )).all()
+                    for ev in final_events:
+                        if ev.id not in seen_ids:
+                            seen_ids.add(ev.id)
+                            yield f"data: {json.dumps(_event_dict(ev), default=str)}\n\n"
                     break
         finally:
+            stop_redis.set()
+            redis_task.cancel()
+            await asyncio.gather(redis_task, return_exceptions=True)
             event_hub.unsubscribe(execution_id, queue)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")

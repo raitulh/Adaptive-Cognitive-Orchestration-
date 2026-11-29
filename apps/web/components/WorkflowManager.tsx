@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AlertTriangle, CheckCircle2, GitBranch, Play, Plus, Save, Trash2 } from "lucide-react";
+import { AcoFlowGraph, type AcoGraphEdgeInput, type AcoGraphNodeInput } from "@/components/graphs/AcoFlowGraph";
 import { AgentItem, api, OrchestratorItem, WorkflowItem } from "@/lib/api";
 import { useWorkspace } from "@/components/WorkspaceContext";
 
@@ -176,6 +177,33 @@ export default function WorkflowManager() {
     syncJsonFromNodes(nodes.map((n) => (n.id === selectedNode.id ? { ...n, ...patch } : n)));
   };
 
+  const graphNodes: AcoGraphNodeInput[] = useMemo(
+    () =>
+      nodes.map((n) => ({
+        id: n.id,
+        label: n.name,
+        kind: n.node_type,
+        subtitle: `deps: ${n.depends_on.length ? n.depends_on.join(", ") : "root"}`,
+        badge: n.id,
+        position: n.position,
+        selected: n.id === selectedNodeId,
+      })),
+    [nodes, selectedNodeId],
+  );
+
+  const graphEdges: AcoGraphEdgeInput[] = useMemo(
+    () =>
+      nodes.flatMap((n) =>
+        (n.depends_on || []).map((depId) => ({
+          id: `${depId}->${n.id}`,
+          source: depId,
+          target: n.id,
+          operator: n.node_type === "condition" ? "condition" : "always",
+        })),
+      ),
+    [nodes],
+  );
+
   return (
     <>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 15, flexWrap: "wrap" }}>
@@ -292,77 +320,38 @@ export default function WorkflowManager() {
             </div>
           </div>
 
-          <div
-            style={{
-              position: "relative",
-              minHeight: 330,
-              border: "1px dashed #cbbba9",
-              borderRadius: 14,
-              background: "#faf4eb",
-              overflow: "auto",
+          <AcoFlowGraph
+            nodes={graphNodes}
+            edges={graphEdges}
+            editable
+            direction="LR"
+            height={360}
+            emptyMessage="Click + agent, + tool, or + human approval above to compose your DAG."
+            onNodeClick={(id) => setSelectedNodeId(id)}
+            onNodesPositionChange={(positions) => {
+              syncJsonFromNodes(
+                nodes.map((n) => (positions[n.id] ? { ...n, position: positions[n.id] } : n)),
+              );
             }}
-          >
-            <svg style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}>
-              {nodes.flatMap((n) =>
-                (n.depends_on || []).map((depId) => {
-                  const src = nodes.find((x) => x.id === depId);
-                  if (!src) return null;
-                  const x1 = (src.position?.x || 40) + 95;
-                  const y1 = (src.position?.y || 40) + 46;
-                  const x2 = (n.position?.x || 40) + 95;
-                  const y2 = (n.position?.y || 40) + 4;
-                  return (
-                    <line
-                      key={`${depId}-${n.id}`}
-                      x1={x1}
-                      y1={y1}
-                      x2={x2}
-                      y2={y2}
-                      stroke="#A56A45"
-                      strokeWidth={2}
-                      strokeDasharray="4 2"
-                    />
-                  );
-                })
-              )}
-            </svg>
-
-            {nodes.length === 0 ? (
-              <div style={{ padding: 70, textAlign: "center" }}>
-                <p className="muted" style={{ fontSize: 13 }}>
-                  Click <strong>+ agent</strong>, <strong>+ tool</strong>, or <strong>+ human approval</strong> above to compose your DAG.
-                </p>
-              </div>
-            ) : (
-              nodes.map((node) => (
-                <div
-                  key={node.id}
-                  onClick={() => setSelectedNodeId(node.id)}
-                  style={{
-                    position: "absolute",
-                    left: node.position?.x || 40,
-                    top: node.position?.y || 40,
-                    width: 190,
-                    padding: 10,
-                    borderRadius: 12,
-                    cursor: "pointer",
-                    background: "var(--surface)",
-                    border: node.id === selectedNodeId ? "2px solid var(--accent)" : "1px solid var(--line)",
-                    boxShadow: "0 8px 20px #2b1e1410",
-                  }}
-                >
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, color: "var(--accent)", fontWeight: 700, textTransform: "uppercase" }}>
-                    <span>{node.node_type.replace("_", " ")}</span>
-                    <span>{node.id}</span>
-                  </div>
-                  <div style={{ fontSize: 12.5, fontWeight: 700, marginTop: 4 }}>{node.name}</div>
-                  <div className="muted" style={{ fontSize: 10.5, marginTop: 3 }}>
-                    deps: {node.depends_on.length ? node.depends_on.join(", ") : "root"}
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
+            onConnectNodes={(source, target) => {
+              syncJsonFromNodes(
+                nodes.map((n) =>
+                  n.id === target && !n.depends_on.includes(source)
+                    ? { ...n, depends_on: [...n.depends_on, source] }
+                    : n,
+                ),
+              );
+            }}
+            onEdgeClick={(_, source, target) => {
+              syncJsonFromNodes(
+                nodes.map((n) =>
+                  n.id === target
+                    ? { ...n, depends_on: n.depends_on.filter((d) => d !== source) }
+                    : n,
+                ),
+              );
+            }}
+          />
 
           <div style={{ marginTop: 12 }}>
             <label className="label">Workflow JSON Definition (synchronized)</label>

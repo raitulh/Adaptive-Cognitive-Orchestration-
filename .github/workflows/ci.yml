@@ -43,11 +43,11 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install -e packages/aco-core
       - run: python -m pip install --no-deps -e packages/aco-sdk
-      - run: python -m pip install -r apps/api/requirements.txt
+      - run: python -m pip install -r apps/api/requirements.txt pytest pytest-asyncio
       - env:
           DATABASE_URL: postgresql+asyncpg://aco:aco-ci-password@localhost:5432/aco
           PYTHONPATH: apps/api:packages/aco-core/src:packages/aco-sdk/src
-        run: alembic upgrade head
+        run: alembic upgrade head && pytest -v tests/integration/test_postgres_rls_and_memory.py
 
   web:
     runs-on: ubuntu-latest
@@ -64,4 +64,5 @@ jobs:
       - run: npm install
       - run: npm run typecheck
       - run: npm run lint
+      - run: npm test
       - run: npm run build

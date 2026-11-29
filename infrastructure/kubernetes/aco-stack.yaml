@@ -3,6 +3,34 @@ kind: Namespace
 metadata:
   name: aco
 ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: aco-workload
+  namespace: aco
+automountServiceAccountToken: false
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: aco-migrate
+  namespace: aco
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      serviceAccountName: aco-workload
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: migrate
+          image: ghcr.io/aco-framework/aco-api:0.2.0
+          command: ["alembic", "upgrade", "head"]
+          envFrom:
+            - secretRef:
+                name: aco-secrets
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -18,6 +46,9 @@ spec:
       labels:
         app: aco-api
     spec:
+      serviceAccountName: aco-workload
+      securityContext:
+        runAsNonRoot: true
       containers:
         - name: api
           image: ghcr.io/aco-framework/aco-api:0.2.0
@@ -65,6 +96,11 @@ spec:
         - name: worker
           image: ghcr.io/aco-framework/aco-api:0.2.0
           command: ["python", "-m", "aco_worker.main"]
+          livenessProbe:
+            exec:
+              command: ["python", "-c", "import os; assert os.path.exists('/proc/1/cmdline')"]
+            initialDelaySeconds: 15
+            periodSeconds: 20
           envFrom:
             - secretRef:
                 name: aco-secrets
@@ -163,3 +199,30 @@ spec:
         target:
           type: Utilization
           averageUtilization: 70
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: aco-api-pdb
+  namespace: aco
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: aco-api
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aco-api-ingress
+  namespace: aco
+spec:
+  podSelector:
+    matchLabels:
+      app: aco-api
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8000

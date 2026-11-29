@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aco_api.db import get_db
+from aco_api.dependencies import apply_rls_context
 from aco_api.models import (
     ApiKey,
     Execution,
@@ -46,6 +47,7 @@ async def authenticate_project_api_key(
     project = await db.get(Project, key.project_id)
     if not project:
         raise HTTPException(404, "API key project no longer exists")
+    await apply_rls_context(db, project.organization_id)
     key.last_used_at = now
     await db.flush()
     return key, project
@@ -306,11 +308,16 @@ async def sdk_learning_report(request: Request, db: AsyncSession = Depends(get_d
     if feedbacks:
         rewards = [max(0.0, min(1.0, float(r.reward))) for r in feedbacks]
         strats = [r.strategy for r in feedbacks]
+        by_s: dict[str, list[float]] = {}
+        for r in feedbacks:
+            by_s.setdefault(r.strategy, []).append(max(0.0, min(1.0, float(r.reward))))
+        best_strat = max(by_s, key=lambda s: sum(by_s[s]) / len(by_s[s]))
+        best_mean = round(sum(by_s[best_strat]) / len(by_s[best_strat]), 4)
         metrics = LearningEvaluator.evaluate(
             chosen_rewards=rewards,
-            oracle_rewards=[max(0.9, r) for r in rewards],
+            oracle_rewards=[max(r, best_mean) for r in rewards],
             chosen_strategies=strats,
-            oracle_strategies=strats,
+            oracle_strategies=[best_strat for _ in strats],
         )
     await db.commit()
     return {"feedback_count": len(feedbacks), "learning_metrics": metrics}

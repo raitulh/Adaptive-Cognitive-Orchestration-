@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     s3_secret_key: str | None = None
     execution_poll_seconds: float = 1.0
     worker_id: str = "aco-worker-local"
+    worker_max_concurrency: int = 4
+    otel_exporter_otlp_endpoint: str | None = None
     rate_limit_per_minute: int = 120
     auth_rate_limit_per_minute: int = 20
     max_request_bytes: int = 2_097_152

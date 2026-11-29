@@ -87,12 +87,11 @@ class BenchmarkSuite:
 
         verifier = VerificationEngine()
         results: list[StrategyBenchmarkMetrics] = []
-        adaptive_chosen: list[str] = []
-        adaptive_rewards: list[float] = []
-        oracle_strategies: list[str] = []
-        oracle_rewards: list[float] = []
+        per_case_rewards: dict[str, dict[str, float]] = {c.id: {} for c in self.cases}
+        adaptive_records: list[tuple[str, str, float]] = []
 
-        for strategy in strategies:
+        ordered_strategies = sorted(strategies, key=lambda s: 1 if s == "adaptive" else 0)
+        for strategy in ordered_strategies:
             latencies: list[float] = []
             qualities: list[float] = []
             tokens_list: list[int] = []
@@ -114,10 +113,12 @@ class BenchmarkSuite:
                         chosen_clean = res.strategy.removeprefix("hierarchical-")
                         if strategy == "adaptive":
                             engine.record_strategy_feedback(chosen_clean, report.quality_score)
-                            adaptive_chosen.append(chosen_clean)
-                            adaptive_rewards.append(report.quality_score)
-                            oracle_strategies.append(case.optimal_strategy)
-                            oracle_rewards.append(max(report.quality_score, 0.9))
+                            adaptive_records.append((case.id, chosen_clean, report.quality_score))
+                        else:
+                            prev = per_case_rewards[case.id].get(strategy)
+                            per_case_rewards[case.id][strategy] = (
+                                report.quality_score if prev is None else (prev + report.quality_score) / 2.0
+                            )
                         total_runs += 1
                         if res.status == ExecutionStatus.COMPLETED and report.passed:
                             successes += 1
@@ -144,7 +145,23 @@ class BenchmarkSuite:
             ))
 
         rq_metrics: dict[str, Any] = {}
-        if adaptive_chosen:
+        if adaptive_records:
+            adaptive_chosen: list[str] = []
+            adaptive_rewards: list[float] = []
+            oracle_strategies: list[str] = []
+            oracle_rewards: list[float] = []
+            case_map = {c.id: c for c in self.cases}
+            for cid, chosen_s, reward_val in adaptive_records:
+                adaptive_chosen.append(chosen_s)
+                adaptive_rewards.append(reward_val)
+                case_baselines = per_case_rewards.get(cid, {})
+                if case_baselines:
+                    best_s, best_r = max(case_baselines.items(), key=lambda kv: kv[1])
+                    oracle_strategies.append(best_s)
+                    oracle_rewards.append(best_r)
+                else:
+                    oracle_strategies.append(case_map[cid].optimal_strategy)
+                    oracle_rewards.append(reward_val)
             rq_metrics["rq2_learning"] = LearningEvaluator.evaluate(
                 chosen_rewards=adaptive_rewards,
                 oracle_rewards=oracle_rewards,

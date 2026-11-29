@@ -1,9 +1,10 @@
 "use client";
 
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Play, RefreshCw, RotateCcw, StopCircle, X } from "lucide-react";
+import { AcoFlowGraph, type AcoGraphEdgeInput, type AcoGraphNodeInput, type AcoNodeStatus } from "@/components/graphs/AcoFlowGraph";
 import { api, ExecutionDetail, ExecutionItem, getApiUrl, OrchestratorItem, WorkflowItem } from "@/lib/api";
 import { useWorkspace } from "@/components/WorkspaceContext";
 
@@ -17,7 +18,8 @@ export function ExecutionsManager() {
 
   const [statusFilter, setStatusFilter] = useState("");
   const [selectedId, setSelectedId] = useState(initialId);
-  const [activeTab, setActiveTab] = useState<"timeline" | "tasks" | "io" | "logs" | "checkpoints">("timeline");
+  const [selectedGraphNodeId, setSelectedGraphNodeId] = useState("");
+  const [activeTab, setActiveTab] = useState<"graph" | "timeline" | "tasks" | "io" | "logs" | "checkpoints">("graph");
   const [liveEvents, setLiveEvents] = useState<EventItem[]>([]);
   const [modal, setModal] = useState(false);
   const [mode, setMode] = useState<"orchestrator" | "workflow">("orchestrator");
@@ -103,6 +105,80 @@ export function ExecutionsManager() {
     },
     onError: (e) => setError(e instanceof Error ? e.message : "Failed to launch execution"),
   });
+
+  const executionGraph = useMemo(() => {
+    if (!detail) return { nodes: [] as AcoGraphNodeInput[], edges: [] as AcoGraphEdgeInput[] };
+    const taskByKey = new Map(detail.tasks.map((t) => [t.node_key, t]));
+    const snapNodes = Array.isArray(detail.workflow_snapshot?.nodes) ? detail.workflow_snapshot.nodes : [];
+    const pendingApprovalNode = detail.checkpoints.find((c) => c.pending_approval_node)?.pending_approval_node;
+
+    if (snapNodes.length > 0) {
+      const gNodes: AcoGraphNodeInput[] = snapNodes.map((raw) => {
+        const nid = String(raw.id || "");
+        const taskRow = taskByKey.get(nid);
+        const status = (
+          pendingApprovalNode === nid
+            ? "waiting_approval"
+            : taskRow?.status || (detail.status === "queued" ? "pending" : "idle")
+        ) as AcoNodeStatus;
+        return {
+          id: nid,
+          label: String(raw.name || taskRow?.name || nid),
+          kind: String(raw.node_type || taskRow?.node_type || "agent"),
+          subtitle: taskRow ? `attempt #${taskRow.attempt} · ${status}` : status,
+          badge: taskRow?.worker_id ? taskRow.worker_id.slice(0, 10) : nid,
+          status,
+          selected: selectedGraphNodeId === nid,
+        };
+      });
+      const gEdges: AcoGraphEdgeInput[] = [];
+      for (const raw of snapNodes) {
+        const nid = String(raw.id || "");
+        const deps = Array.isArray(raw.depends_on) ? raw.depends_on : [];
+        const taskRow = taskByKey.get(nid);
+        for (const dep of deps) {
+          gEdges.push({
+            id: `${String(dep)}->${nid}`,
+            source: String(dep),
+            target: nid,
+            animated: taskRow?.status === "running",
+          });
+        }
+      }
+      return { nodes: gNodes, edges: gEdges };
+    }
+
+    const rootNode: AcoGraphNodeInput = {
+      id: "exec-root",
+      label: detail.strategy ? `Coordinator (${detail.strategy})` : "ACO Coordinator",
+      kind: "orchestrator",
+      subtitle: detail.status,
+      badge: detail.id.slice(0, 8),
+      status: (detail.status === "waiting_approval" ? "waiting_approval" : detail.status) as AcoNodeStatus,
+      selected: selectedGraphNodeId === "exec-root",
+    };
+    const taskNodes: AcoGraphNodeInput[] = detail.tasks.map((t) => ({
+      id: t.node_key,
+      label: t.name,
+      kind: t.node_type || "agent",
+      subtitle: `attempt #${t.attempt} · ${t.status}`,
+      badge: t.worker_id ? t.worker_id.slice(0, 10) : undefined,
+      status: (t.status || "pending") as AcoNodeStatus,
+      selected: selectedGraphNodeId === t.node_key,
+    }));
+    const taskEdges: AcoGraphEdgeInput[] = detail.tasks.map((t) => ({
+      id: `exec-root->${t.node_key}`,
+      source: "exec-root",
+      target: t.node_key,
+      animated: t.status === "running",
+    }));
+    return { nodes: [rootNode, ...taskNodes], edges: taskEdges };
+  }, [detail, selectedGraphNodeId]);
+
+  const selectedGraphTask = useMemo(
+    () => detail?.tasks.find((t) => t.node_key === selectedGraphNodeId) || null,
+    [detail, selectedGraphNodeId],
+  );
 
   async function actionExecution(action: "cancel" | "retry" | "replay") {
     if (!selectedId) return;
@@ -242,7 +318,7 @@ export function ExecutionsManager() {
             </div>
 
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 16, borderBottom: "1px solid var(--line)", paddingBottom: 10 }}>
-              {(["timeline", "tasks", "io", "logs", "checkpoints"] as const).map((tab) => (
+              {(["graph", "timeline", "tasks", "io", "logs", "checkpoints"] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
@@ -253,6 +329,35 @@ export function ExecutionsManager() {
                 </button>
               ))}
             </div>
+
+            {activeTab === "graph" && (
+              <div style={{ marginTop: 14, display: "grid", gap: 12 }}>
+                <AcoFlowGraph
+                  nodes={executionGraph.nodes}
+                  edges={executionGraph.edges}
+                  direction="LR"
+                  height={320}
+                  emptyMessage="Waiting for orchestrator or workflow graph nodes…"
+                  onNodeClick={(nodeId) => setSelectedGraphNodeId(nodeId)}
+                />
+                {selectedGraphTask && (
+                  <div className="card" style={{ padding: 12, background: "var(--beige)" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5 }}>
+                      <strong>{selectedGraphTask.name} ({selectedGraphTask.node_key})</strong>
+                      <span className={`status ${selectedGraphTask.status}`}>{selectedGraphTask.status}</span>
+                    </div>
+                    {selectedGraphTask.output && (
+                      <pre style={{ margin: "8px 0 0", fontSize: 11.5, whiteSpace: "pre-wrap" }}>
+                        {selectedGraphTask.output.slice(0, 600)}
+                      </pre>
+                    )}
+                    {selectedGraphTask.error && (
+                      <div className="error" style={{ marginTop: 8 }}>{selectedGraphTask.error}</div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             {activeTab === "timeline" && (
               <div style={{ marginTop: 14, maxHeight: 380, overflowY: "auto" }}>

@@ -341,13 +341,15 @@ async def get_learning_report(
     learning_summary: dict = {}
     if feedbacks:
         rewards = [max(0.0, min(1.0, float(r.reward))) for r in feedbacks]
-        oracle_rewards = [max(0.9, r) for r in rewards]
         strats = [r.strategy for r in feedbacks]
+        best_stat = max(strategy_stats, key=lambda item: item["mean_reward"]) if strategy_stats else None
+        best_strat = best_stat["strategy"] if best_stat else strats[0]
+        best_mean = float(best_stat["mean_reward"]) if best_stat else rewards[0]
         learning_summary = LearningEvaluator.evaluate(
             chosen_rewards=rewards,
-            oracle_rewards=oracle_rewards,
+            oracle_rewards=[max(r, best_mean) for r in rewards],
             chosen_strategies=strats,
-            oracle_strategies=strats,
+            oracle_strategies=[best_strat for _ in strats],
         )
 
     return {

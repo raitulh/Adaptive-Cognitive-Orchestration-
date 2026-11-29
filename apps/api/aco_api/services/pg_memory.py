@@ -13,7 +13,7 @@ from aco.memory.store import (
     rrf_fuse_ranks,
 )
 from aco.models import MemoryKind
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aco_api.models import (
@@ -30,12 +30,32 @@ def _as_utc(dt: datetime) -> datetime:
 
 
 class PgMemoryStore(MemoryBackend):
-    """Durable SQL-backed MemoryBackend (PostgreSQL + pgvector/GIN or async SQLite) with RRF hybrid ranking."""
+    """Durable SQL-backed MemoryBackend (PostgreSQL + pgvector/GIN FTS or async SQLite) with RRF hybrid ranking."""
 
-    def __init__(self, db: AsyncSession, *, project_id: str | None = None, execution_id: str | None = None) -> None:
+    def __init__(
+        self,
+        db: AsyncSession,
+        *,
+        project_id: str | None = None,
+        execution_id: str | None = None,
+        embedding_provider: Any = None,
+        embedding_model: str | None = None,
+    ) -> None:
         self.db = db
         self.project_id = project_id
         self.execution_id = execution_id
+        self.embedding_provider = embedding_provider
+        self.embedding_model = embedding_model
+
+    async def _compute_embedding(self, text_value: str) -> tuple[list[float], str]:
+        if self.embedding_provider is not None:
+            try:
+                vecs = await self.embedding_provider.embed([text_value], model=self.embedding_model)
+                if vecs and vecs[0]:
+                    return list(vecs[0]), str(self.embedding_model or type(self.embedding_provider).__name__)
+            except Exception:
+                pass
+        return _default_embed(text_value), "aco-hash-64"
 
     async def add(
         self,
@@ -95,7 +115,10 @@ class PgMemoryStore(MemoryBackend):
                 version = parent.version + 1
 
         expires = now + timedelta(seconds=ttl_seconds) if ttl_seconds is not None else None
-        vec = embedding or _default_embed(content)
+        if embedding is not None:
+            vec, emb_model = list(embedding), "external"
+        else:
+            vec, emb_model = await self._compute_embedding(content)
         row = MemoryItemRecord(
             organization_id=tenant_id,
             project_id=self.project_id,
@@ -118,7 +141,7 @@ class PgMemoryStore(MemoryBackend):
         emb = MemoryEmbedding(
             organization_id=tenant_id,
             memory_item_id=row.id,
-            model="aco-hash-64",
+            model=emb_model,
             dimensions=len(vec),
             vector_json=vec,
         )
@@ -200,7 +223,48 @@ class PgMemoryStore(MemoryBackend):
         if self.project_id:
             stmt = stmt.where(MemoryItemRecord.project_id == self.project_id)
 
-        rows = (await self.db.execute(stmt)).scalars().all()
+        bind = self.db.get_bind()
+        is_pg = bind is not None and bind.dialect.name == "postgresql"
+        candidate_limit = max(60, limit * 10)
+        rows: list[MemoryItemRecord] = []
+        pg_fts_scores: dict[str, float] = {}
+
+        if is_pg and query.strip():
+            # SQL-level FTS prefiltering using GIN ix_memory_items_fts
+            ts_vec = func.to_tsvector("english", func.coalesce(MemoryItemRecord.content, ""))
+            ts_query = func.plainto_tsquery("english", query.strip())
+            fts_stmt = (
+                stmt.add_columns(func.ts_rank_cd(ts_vec, ts_query).label("rank"))
+                .where(ts_vec.op("@@")(ts_query))
+                .order_by(text("rank DESC"), MemoryItemRecord.importance.desc())
+                .limit(candidate_limit)
+            )
+            fts_res = (await self.db.execute(fts_stmt)).all()
+            seen_row_ids: set[str] = set()
+            for r_obj, rank_val in fts_res:
+                rows.append(r_obj)
+                seen_row_ids.add(r_obj.id)
+                pg_fts_scores[r_obj.id] = float(rank_val or 0.0)
+            if len(rows) < candidate_limit:
+                extra_rows = (
+                    await self.db.execute(
+                        stmt.order_by(MemoryItemRecord.importance.desc(), MemoryItemRecord.created_at.desc())
+                        .limit(candidate_limit)
+                    )
+                ).scalars().all()
+                for er in extra_rows:
+                    if er.id not in seen_row_ids:
+                        rows.append(er)
+                        seen_row_ids.add(er.id)
+        else:
+            rows = list(
+                (
+                    await self.db.execute(
+                        stmt.order_by(MemoryItemRecord.importance.desc(), MemoryItemRecord.created_at.desc())
+                        .limit(candidate_limit if is_pg else 2000)
+                    )
+                ).scalars().all()
+            )
         ids = [r.id for r in rows]
         emb_map: dict[str, list[float]] = {}
         if ids:
@@ -212,7 +276,7 @@ class PgMemoryStore(MemoryBackend):
             emb_map = {e.memory_item_id: list(e.vector_json or []) for e in embs}
 
         terms = {t for t in re.findall(r"[a-z0-9]+", query.lower()) if t}
-        query_vec = _default_embed(query)
+        query_vec, _ = await self._compute_embedding(query)
         candidates: list[tuple[MemoryItemRecord, float, float, float, list[float]]] = []
 
         for r in rows:
@@ -227,8 +291,9 @@ class PgMemoryStore(MemoryBackend):
                 continue
             vec = emb_map.get(r.id) or _default_embed(r.content)
             hay = (r.content + " " + str(r.extra_metadata)).lower()
-            lexical = (sum(1 for t in terms if t in hay) / len(terms)) if terms else 0.0
-            vec_sim = max(0.0, _cosine(query_vec, vec))
+            term_lex = (sum(1 for t in terms if t in hay) / len(terms)) if terms else 0.0
+            lexical = max(term_lex, min(1.0, pg_fts_scores.get(r.id, 0.0)))
+            vec_sim = max(0.0, _cosine(query_vec, vec)) if len(query_vec) == len(vec) else max(0.0, _cosine(_default_embed(query), _default_embed(r.content)))
             if query.strip() and lexical == 0.0 and vec_sim < 0.08:
                 continue
             age_hours = max(0.0, (now - created).total_seconds() / 3600.0)

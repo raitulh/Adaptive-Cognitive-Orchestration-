@@ -27,7 +27,9 @@ from aco import (
     Tool,
     WeightedRewardSelector,
     Workflow,
+    configure_otel_exporter,
     validate_execution_transition,
+    validate_outbound_url_async,
     validate_task_transition,
 )
 
@@ -61,6 +63,8 @@ __all__ = [
     "Tool",
     "WeightedRewardSelector",
     "Workflow",
+    "configure_otel_exporter",
     "validate_execution_transition",
+    "validate_outbound_url_async",
     "validate_task_transition",
 ]

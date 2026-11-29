@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from aco.observability import configure_otel_exporter
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -26,6 +27,7 @@ from aco_api.routes import (
 settings = get_settings()
 if settings.is_production and settings.secret_key == "dev-only-change-me-before-deploying-please":
     raise RuntimeError("SECRET_KEY must be replaced before production startup")
+configure_otel_exporter(service_name="aco-api", otlp_endpoint=settings.otel_exporter_otlp_endpoint)
 
 app = FastAPI(
     title="ACO Control Plane API",

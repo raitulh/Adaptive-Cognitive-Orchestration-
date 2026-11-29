@@ -3,6 +3,7 @@
 import { FormEvent, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { GitBranch, Plus, Save, Trash2, X } from "lucide-react";
+import { AcoFlowGraph } from "@/components/graphs/AcoFlowGraph";
 import { AgentItem, api, OrchestratorItem } from "@/lib/api";
 import { useWorkspace } from "@/components/WorkspaceContext";
 
@@ -203,43 +204,29 @@ export function OrchestratorsManager() {
       {projectId && topology && (
         <div style={{ display: "grid", gridTemplateColumns: "1.3fr 0.7fr", gap: 16, marginTop: 16 }}>
           <section className="card" style={{ padding: 20 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
               <GitBranch size={15} />
               <strong style={{ fontSize: 14 }}>Live Orchestration Hierarchy & Edges</strong>
             </div>
-            <div style={{ display: "grid", gap: 8, marginTop: 12 }}>
-              {topology.live_graph.nodes.map((node) => (
-                <div
-                  key={node.id}
-                  style={{
-                    border: "1px solid var(--line)",
-                    borderRadius: 12,
-                    padding: "10px 14px",
-                    background: node.kind === "meta_orchestrator" ? "var(--beige)" : "var(--surface)",
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    fontSize: 12.5,
-                  }}
-                >
-                  <div>
-                    <strong>{node.label}</strong>
-                    <span className="muted" style={{ marginLeft: 8, fontSize: 11 }}>{node.kind}</span>
-                  </div>
-                  <span className="status">{node.strategy || node.role || "node"}</span>
-                </div>
-              ))}
-              {topology.live_graph.edges.length > 0 && (
-                <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
-                  Active edges:{" "}
-                  {topology.live_graph.edges.map((e, idx) => (
-                    <span key={idx} style={{ marginRight: 10 }}>
-                      {e.source} —[{e.relation}]→ {e.target}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
+            <AcoFlowGraph
+              direction="TB"
+              height={340}
+              emptyMessage="Create an orchestrator and assign agents to visualize the hierarchy."
+              nodes={topology.live_graph.nodes.map((node) => ({
+                id: node.id,
+                label: node.label,
+                kind: node.kind,
+                subtitle: node.strategy || node.role || undefined,
+                status: node.kind === "meta_orchestrator" ? "ready" : "idle",
+              }))}
+              edges={topology.live_graph.edges.map((e, idx) => ({
+                id: `topo-${idx}-${e.source}-${e.target}`,
+                source: e.source,
+                target: e.target,
+                label: e.relation,
+                animated: e.relation === "delegates_to",
+              }))}
+            />
           </section>
 
           <section className="card" style={{ padding: 20 }}>

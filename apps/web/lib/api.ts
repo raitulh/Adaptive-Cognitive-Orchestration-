@@ -169,6 +169,10 @@ export type ExecutionDetail = ExecutionItem & {
     efficiency_score: number;
     incomplete_reasons: string[];
   } | null;
+  workflow_snapshot?: {
+    nodes?: Record<string, unknown>[];
+    edges?: Record<string, unknown>[];
+  } | null;
 };
 
 export type MemoryItem = {

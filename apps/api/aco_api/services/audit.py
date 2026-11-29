@@ -6,9 +6,8 @@ import json
 import time
 from typing import Any
 
-import httpx
 from aco.security.redaction import redact_secrets
-from aco.security.ssrf import validate_outbound_url
+from aco.security.ssrf import build_ssrf_safe_async_client, validate_outbound_url_async
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -91,10 +90,10 @@ async def dispatch_webhooks(
         status_code: int | None = None
         response_text: str | None = None
         try:
-            validate_outbound_url(hook.url)
+            await validate_outbound_url_async(hook.url)
             raw_secret = decrypt_secret(hook.secret_ciphertext)
             sig = sign_webhook_payload(raw_secret, ts, body_bytes)
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with build_ssrf_safe_async_client(timeout=5.0) as client:
                 resp = await client.post(
                     hook.url,
                     content=body_bytes,

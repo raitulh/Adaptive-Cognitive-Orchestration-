@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterator
@@ -15,6 +16,36 @@ try:
     from opentelemetry import trace as otel_trace
 except Exception:  # pragma: no cover - optional dependency path
     otel_trace = None
+
+
+def configure_otel_exporter(*, service_name: str = "aco-runtime", otlp_endpoint: str | None = None) -> bool:
+    """Optionally initialize an OpenTelemetry TracerProvider with OTLP export if configured."""
+    endpoint = otlp_endpoint or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+    if not endpoint or otel_trace is None:
+        return False
+    try:
+        from opentelemetry.sdk.resources import Resource
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+        exporter_cls: Any = None
+        try:
+            from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+            exporter_cls = OTLPSpanExporter
+        except Exception:
+            try:
+                from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+                exporter_cls = OTLPSpanExporter
+            except Exception:
+                exporter_cls = None
+
+        provider = TracerProvider(resource=Resource.create({"service.name": service_name}))
+        if exporter_cls is not None:
+            provider.add_span_processor(BatchSpanProcessor(exporter_cls(endpoint=endpoint)))
+        otel_trace.set_tracer_provider(provider)
+        return True
+    except Exception:
+        return False
 
 
 @dataclass
@@ -38,13 +69,16 @@ class MetricSample:
 
 
 class TelemetryRecorder:
-    """OpenTelemetry-compatible tracer and Prometheus-exportable metrics store."""
+    """OpenTelemetry-compatible tracer and bounded Prometheus-exportable metrics store."""
 
-    def __init__(self, service_name: str = "aco-runtime") -> None:
+    def __init__(self, service_name: str = "aco-runtime", *, max_histogram_samples: int = 1000) -> None:
         self.service_name = service_name
+        self._max_histogram_samples = max(16, max_histogram_samples)
         self.spans: list[SpanRecord] = []
         self.counters: dict[str, float] = defaultdict(float)
-        self.histograms: dict[str, list[float]] = defaultdict(list)
+        self.histograms: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=self._max_histogram_samples))
+        self._histogram_counts: dict[str, int] = defaultdict(int)
+        self._histogram_sums: dict[str, float] = defaultdict(float)
         self._tracer = otel_trace.get_tracer(service_name) if otel_trace else None
 
     def increment(self, metric: str, amount: float = 1.0, **labels: str) -> None:
@@ -54,6 +88,8 @@ class TelemetryRecorder:
     def observe(self, metric: str, value: float, **labels: str) -> None:
         key = self._metric_key(metric, labels)
         self.histograms[key].append(value)
+        self._histogram_counts[key] += 1
+        self._histogram_sums[key] += float(value)
 
     @contextlib.contextmanager
     def span(self, name: str, *, trace_id: str | None = None, **attributes: Any) -> Iterator[SpanRecord]:
@@ -92,13 +128,14 @@ class TelemetryRecorder:
         lines: list[str] = []
         for key, val in sorted(self.counters.items()):
             lines.append(f"{key} {val}")
-        for key, samples in sorted(self.histograms.items()):
-            if not samples:
+        for key in sorted(self._histogram_counts.keys()):
+            count = self._histogram_counts[key]
+            if not count:
                 continue
             name_part, _, label_part = key.partition("{")
             lbl = "{" + label_part if label_part else ""
-            lines.append(f"{name_part}_count{lbl} {len(samples)}")
-            lines.append(f"{name_part}_sum{lbl} {sum(samples):.4f}")
+            lines.append(f"{name_part}_count{lbl} {count}")
+            lines.append(f"{name_part}_sum{lbl} {self._histogram_sums[key]:.4f}")
         return "\n".join(lines) + ("\n" if lines else "")
 
     @staticmethod

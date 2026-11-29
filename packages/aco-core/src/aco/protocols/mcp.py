@@ -7,7 +7,7 @@ from uuid import uuid4
 import httpx
 
 from aco.errors import ProtocolError
-from aco.security.ssrf import validate_outbound_url
+from aco.security.ssrf import build_ssrf_safe_async_client, validate_outbound_url
 from aco.tools.base import Tool
 
 MCPTransport = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -37,6 +37,7 @@ class MCPClient:
         self.endpoint = endpoint
         self._transport = transport
         self.headers = headers or {}
+        self.allow_private = allow_private
         self.timeout = timeout
         self.server_capabilities: dict[str, Any] = {}
 
@@ -52,7 +53,7 @@ class MCPClient:
         else:
             assert self.endpoint is not None
             try:
-                async with httpx.AsyncClient(timeout=self.timeout) as client:
+                async with build_ssrf_safe_async_client(allow_private=self.allow_private, timeout=self.timeout) as client:
                     response = await client.post(self.endpoint, json=payload, headers=self.headers)
                     response.raise_for_status()
                     data = response.json()

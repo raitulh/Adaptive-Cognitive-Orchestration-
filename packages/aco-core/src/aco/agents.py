@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -11,6 +12,21 @@ from aco.errors import CancellationError, ExecutionError
 from aco.models import AgentConfig, AgentResult, LLMMessage
 from aco.providers.registry import ProviderRegistry
 from aco.tools.base import ToolRegistry, validate_json_schema
+
+
+def compact_context(text: str, *, max_chars: int = 12000) -> str:
+    """Compact long execution context while preserving both lead instructions and latest turn outputs."""
+    stripped = text.strip()
+    if len(stripped) <= max_chars:
+        return stripped
+    head_len = max(500, int(max_chars * 0.4))
+    tail_len = max(500, max_chars - head_len - 48)
+    omitted = len(stripped) - (head_len + tail_len)
+    return (
+        stripped[:head_len].rstrip()
+        + f"\n\n[... {omitted} chars compacted for context window ...]\n\n"
+        + stripped[-tail_len:].lstrip()
+    )
 
 
 @dataclass
@@ -95,6 +111,7 @@ class Agent:
         output_schema: dict[str, Any] | None = None,
         mailbox: AgentMailbox | None = None,
         cancel_event: asyncio.Event | None = None,
+        on_token: Callable[[str], Awaitable[None]] | None = None,
     ) -> AgentResult:
         started = datetime.now(timezone.utc)
         provider = providers.get(self.config.provider)
@@ -109,7 +126,7 @@ class Agent:
         system = f"You are {self.config.name}, acting as {self.config.role}.\n{self.config.instructions}"
         combined_context = (context + inbox_notes).strip()
         if combined_context:
-            system += f"\n\nRelevant execution context:\n{combined_context[:12000]}"
+            system += f"\n\nRelevant execution context:\n{compact_context(combined_context, max_chars=12000)}"
 
         messages = [LLMMessage(role="system", content=system), LLMMessage(role="user", content=task)]
         tool_count = 0
@@ -119,6 +136,35 @@ class Agent:
         has_cost = False
         permission_set = permissions or set(self.config.permissions)
         effective_schema = output_schema or self.config.output_schema
+
+        if on_token is not None and not self.config.allowed_tools and effective_schema is None:
+            chunks: list[str] = []
+            async for delta in provider.stream(
+                model=self.config.model,
+                messages=messages,
+                temperature=self.config.temperature,
+                tools=None,
+            ):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise CancellationError(f"Agent '{self.config.name}' cancelled")
+                if delta:
+                    chunks.append(delta)
+                    await on_token(delta)
+            final_text = "".join(chunks)
+            est_in = max(1, (len(system) + len(task)) // 4)
+            est_out = max(1, len(final_text) // 4) if final_text else 0
+            finished = datetime.now(timezone.utc)
+            return AgentResult(
+                agent_id=self.config.id,
+                agent_name=self.config.name,
+                output=final_text,
+                tool_calls=0,
+                input_tokens=est_in,
+                output_tokens=est_out,
+                estimated_cost_usd=provider.estimate_cost(self.config.model, est_in, est_out),
+                started_at=started,
+                finished_at=finished,
+            )
 
         for _ in range(self.config.max_tool_calls + 1):
             if cancel_event is not None and cancel_event.is_set():
@@ -149,6 +195,8 @@ class Agent:
                     except Exception as exc:
                         raise ExecutionError(f"Agent '{self.config.name}' failed output validation: {exc}") from exc
 
+                if on_token is not None and response.content:
+                    await on_token(response.content)
                 finished = datetime.now(timezone.utc)
                 return AgentResult(
                     agent_id=self.config.id,
