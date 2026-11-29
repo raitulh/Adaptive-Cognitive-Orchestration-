@@ -66,15 +66,15 @@ def upgrade() -> None:
     if bind.dialect.name == "postgresql":
         for table in TENANT_RLS_NEW_TABLES:
             bind.execute(text(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+            bind.execute(text(f"DROP POLICY IF EXISTS aco_tenant_isolation ON {table}"))
             bind.execute(text(
-                f"DROP POLICY IF EXISTS aco_tenant_isolation ON {table}; "
                 f"CREATE POLICY aco_tenant_isolation ON {table} "
-                f"USING (current_setting('app.current_organization_id', true) IS NULL "
-                f"OR current_setting('app.current_organization_id', true) = '' "
-                f"OR organization_id = current_setting('app.current_organization_id', true)) "
-                f"WITH CHECK (current_setting('app.current_organization_id', true) IS NULL "
-                f"OR current_setting('app.current_organization_id', true) = '' "
-                f"OR organization_id = current_setting('app.current_organization_id', true));"
+                "USING (current_setting('app.current_organization_id', true) IS NULL "
+                "OR current_setting('app.current_organization_id', true) = '' "
+                "OR organization_id = current_setting('app.current_organization_id', true)) "
+                "WITH CHECK (current_setting('app.current_organization_id', true) IS NULL "
+                "OR current_setting('app.current_organization_id', true) = '' "
+                "OR organization_id = current_setting('app.current_organization_id', true))"
             ))
 
 

@@ -5,7 +5,7 @@ Revises: 0001_initial
 """
 from __future__ import annotations
 
-from alembic import op
+from alembic import context, op
 from sqlalchemy import text
 
 from aco_api.db import Base
@@ -67,14 +67,15 @@ def upgrade() -> None:
     Base.metadata.create_all(bind=bind, checkfirst=True)
 
     if bind.dialect.name == "postgresql":
-        # Enable pgvector if available on the Postgres server.
-        bind.execute(text(
-            "DO $$ BEGIN "
-            "IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector') THEN "
-            "CREATE EXTENSION IF NOT EXISTS vector; "
-            "END IF; "
-            "END $$;"
-        ))
+        # Enable pgvector if available on the Postgres server (single-statement calls for asyncpg).
+        if context.is_offline_mode():
+            bind.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+        else:
+            has_vector = bind.execute(
+                text("SELECT 1 FROM pg_available_extensions WHERE name = 'vector'")
+            ).scalar()
+            if has_vector:
+                bind.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         # Full-text search GIN index on memory content.
         bind.execute(text(
             "CREATE INDEX IF NOT EXISTS ix_memory_items_fts "
@@ -83,15 +84,15 @@ def upgrade() -> None:
         # Apply tenant-level Row-Level Security policies when app.current_organization_id is set.
         for table in TENANT_RLS_TABLES:
             bind.execute(text(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+            bind.execute(text(f"DROP POLICY IF EXISTS aco_tenant_isolation ON {table}"))
             bind.execute(text(
-                f"DROP POLICY IF EXISTS aco_tenant_isolation ON {table}; "
                 f"CREATE POLICY aco_tenant_isolation ON {table} "
-                f"USING (current_setting('app.current_organization_id', true) IS NULL "
-                f"OR current_setting('app.current_organization_id', true) = '' "
-                f"OR organization_id = current_setting('app.current_organization_id', true)) "
-                f"WITH CHECK (current_setting('app.current_organization_id', true) IS NULL "
-                f"OR current_setting('app.current_organization_id', true) = '' "
-                f"OR organization_id = current_setting('app.current_organization_id', true));"
+                "USING (current_setting('app.current_organization_id', true) IS NULL "
+                "OR current_setting('app.current_organization_id', true) = '' "
+                "OR organization_id = current_setting('app.current_organization_id', true)) "
+                "WITH CHECK (current_setting('app.current_organization_id', true) IS NULL "
+                "OR current_setting('app.current_organization_id', true) = '' "
+                "OR organization_id = current_setting('app.current_organization_id', true))"
             ))
 
 
